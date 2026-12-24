@@ -458,6 +458,90 @@ python -m trading_bot.cli backtest-spot --strategy wpr_extremes \
    **de backtest**.
 
 
+## Caminho 4: mini índice e mini dólar (B3)
+
+Depois de Forex (IQ Option) e cripto (Binance) reprovarem, o próximo
+mercado testado é o futuro da B3 — WIN e WDO, em day trade.
+
+### Antes de tudo: o custo NÃO era o problema
+
+A tentação é achar que a B3 resolve porque "as taxas são menores". Não é
+isso. Na Binance eu refiz o teste com a **taxa zerada**:
+
+| taxa | equilíbrio | falta | p |
+|---|---|---|---|
+| 0,100% | 30,00% | −1,10pp | 0,172 |
+| **0,000%** | **25,00%** | **+3,90pp** | **0,172** |
+
+Operando de graça, o p-valor não se mexeu. Ele mede se o acerto se
+distingue do acaso — e não se distinguia. Custo menor não cria vantagem
+onde ela não existe; só reduz o tamanho do prejuízo.
+
+O motivo legítimo para testar a B3 é outro: **é um mercado diferente**,
+com outros participantes e outra dinâmica. Isso é hipótese nova. "Taxa
+menor" não é.
+
+### Por que um motor separado
+
+Futuro não é spot. O motor `backtest-b3` existe porque:
+
+- **Preço é ponto, não porcentagem.** No WIN o stop natural é "150
+  pontos", não "1%".
+- **Custo é fixo por contrato.** Emolumento e deslizamento valem alguns
+  reais, indiferentes ao tamanho da conta.
+- **Vender é simétrico.** Futuro não tem aluguel — a perna vendida custa
+  o mesmo que a comprada, diferente da Binance spot.
+- **Day trade zera no fim do pregão.** Nada atravessa a noite, e nenhum
+  gap de abertura entra na conta.
+
+### Passo 1 — Coletar os dados
+
+A B3 não tem endpoint público gratuito. O caminho é o MetaTrader 5, que
+sua corretora fornece. Com o terminal **aberto e logado**:
+
+```powershell
+python -m pip install MetaTrader5
+python -m trading_bot.cli coletar-b3 --symbol "WIN$" --timeframe 5 --candles 50000
+```
+
+Isso grava um CSV em `dados/`. Congelar num arquivo é o que torna o
+resultado reproduzível — backtest que rebaixa dados a cada execução muda
+de resposta sozinho.
+
+> **Confira o aviso de horário.** O MT5 entrega a hora do SERVIDOR da
+> corretora, que nem sempre é a de Brasília. Se os candles aparecerem de
+> madrugada, o filtro de day trade corta o pregão inteiro e o teste fica
+> inválido **sem dar erro nenhum**. O comando checa isso e avisa.
+
+### Passo 2 — Testar
+
+```powershell
+python -m trading_bot.cli backtest-b3 --csv dados/WIN_5min.csv --stop 150 --alvo 450
+```
+
+Parâmetros que importam:
+
+| flag | padrão | o que é |
+|---|---|---|
+| `--stop` / `--alvo` | 150 / 450 | barreiras **em pontos** |
+| `--custo` | 10 pts | ida+volta por contrato (WIN: 10 pts = R$ 2,00) |
+| `--contratos` | 1 | tamanho da posição |
+| `--fechar-as` | 17:30 | hora de zerar a posição |
+
+O custo padrão de 10 pontos equivale a dois ticks de atrito no WIN —
+premissa realista incluindo emolumento e deslizamento, não otimista.
+
+### Referência de contratos
+
+| | WIN (mini índice) | WDO (mini dólar) |
+|---|---|---|
+| valor do ponto | R$ 0,20 | R$ 10,00 |
+| tick mínimo | 5 pts (R$ 1,00) | 0,5 pt (R$ 5,00) |
+
+Com o Ibovespa em 130.000, um contrato WIN representa ~R$ 26.000 de
+exposição. Margem pequena não significa risco pequeno.
+
+
 ## Comandos que você vai usar
 
 ```powershell

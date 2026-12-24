@@ -39,3 +39,6 @@ history.json
 Thumbs.db
 .idea/
 .vscode/
+
+# Candles coletados da B3 (grandes, reproduzíveis pelo coletar-b3)
+dados/

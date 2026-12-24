@@ -1222,6 +1222,163 @@ def cmd_strategies(args) -> int:
     return 0
 
 
+
+def cmd_coletar_b3(args) -> int:
+    """Baixa candles de WIN/WDO do MetaTrader 5 e grava em CSV.
+
+    Separado do backtest de propósito: a coleta exige Windows com o
+    terminal aberto, o teste não. Congelar num arquivo é o que deixa o
+    resultado reproduzível e auditável depois.
+    """
+    from .data.b3 import (B3Error, coletar_mt5, conferir_pregao,
+                          especificacao, salvar_csv)
+
+    try:
+        spec = especificacao(args.symbol)
+    except B3Error as exc:
+        print(f"\n✖ {exc}\n")
+        return 1
+
+    print(f"\nColetando {args.candles} candles de {args.symbol} "
+          f"({spec['nome']}) em {args.timeframe} min...")
+    try:
+        df = coletar_mt5(args.symbol, args.timeframe, args.candles)
+    except B3Error as exc:
+        print(f"\n✖ {exc}\n")
+        return 1
+
+    conf = conferir_pregao(df)
+    destino = args.saida or f"dados/{args.symbol.replace('$', '')}_{args.timeframe}min.csv"
+    caminho = salvar_csv(df, destino)
+
+    dias = (df["timestamp"].iloc[-1] - df["timestamp"].iloc[0]).days
+    print(f"\n  {len(df)} candles  ({df['timestamp'].iloc[0]} → "
+          f"{df['timestamp'].iloc[-1]}, {dias} dias corridos)")
+    print(f"  Horário dos candles: {conf['primeira_hora']}h às "
+          f"{conf['ultima_hora']}h  ({conf['fora_do_pregao_pct']}% fora de 9h-18h)")
+    if not conf["ok"]:
+        # Fuso errado não dá erro: dá um backtest silenciosamente inválido.
+        print(f"\n  ⚠ ATENÇÃO: {conf['motivo']}.")
+        print("    O filtro de day trade usa a hora do candle. Se o fuso")
+        print("    estiver deslocado, o teste inteiro fica sem sentido.")
+        print("    Confira o fuso do servidor no MT5 antes de confiar.")
+    else:
+        print(f"  ✔ {conf['motivo']}")
+    print(f"\n  Gravado em: {caminho}\n")
+    print(f"  Agora rode:\n    python -m trading_bot.cli backtest-b3 "
+          f"--csv {caminho}\n")
+    return 0
+
+
+def cmd_backtest_b3(args) -> int:
+    """Testa as estratégias em minicontrato da B3, em regime de day trade."""
+    from datetime import time as dtime
+
+    from .backtest.futuros import FuturosBacktester, breakeven_pontos
+    from .data.b3 import B3Error, carregar_csv, conferir_pregao, especificacao
+    from .core.strategies import available_strategies
+
+    try:
+        df = carregar_csv(args.csv)
+        spec = especificacao(args.symbol or Path(args.csv).stem)
+    except B3Error as exc:
+        print(f"\n✖ {exc}\n")
+        return 1
+
+    if len(df) < 200:
+        print(f"\n✖ Apenas {len(df)} candles — insuficiente.\n")
+        return 1
+
+    conf = conferir_pregao(df)
+    if not conf["ok"]:
+        print(f"\n  ⚠ {conf['motivo']}  "
+              f"({conf['fora_do_pregao_pct']}% fora de 9h-18h)\n")
+
+    try:
+        h, m = (int(x) for x in args.fechar_as.split(":"))
+        fechar = dtime(h, m)
+    except Exception:
+        print(f"\n✖ --fechar-as deve ser HH:MM (recebi '{args.fechar_as}').\n")
+        return 1
+
+    settings = get_settings()
+    cfg = settings.strategy.model_copy(
+        update={"min_confidence": args.min_confidence})
+
+    bt = FuturosBacktester(
+        cfg, valor_ponto=spec["valor_ponto"], tick=spec["tick"],
+        stop_pontos=args.stop, alvo_pontos=args.alvo,
+        custo_pontos=args.custo, contratos=args.contratos,
+        capital_inicial=args.capital, fechar_as=fechar,
+        max_barras=args.max_barras,
+    )
+
+    nomes = [args.strategy] if args.strategy else [s["name"] for s in available_strategies()]
+    simbolo = args.symbol or spec["prefixo"]
+    dias = (df["timestamp"].iloc[-1] - df["timestamp"].iloc[0]).days
+    custo_reais = args.custo * spec["valor_ponto"] * args.contratos
+    be = breakeven_pontos(args.stop, args.alvo, args.custo)
+
+    print(f"\n  {len(df)} candles de {simbolo} ({spec['nome']}) — "
+          f"{dias} dias corridos")
+    print("=" * 104)
+    print(f"  BACKTEST B3 — {simbolo} | stop {args.stop:.0f} pts | "
+          f"alvo {args.alvo:.0f} pts | {args.contratos} contrato(s) | "
+          f"day trade até {args.fechar_as}")
+    print(f"  ponto = R$ {spec['valor_ponto']:.2f} | custo ida+volta "
+          f"{args.custo:.1f} pts = R$ {custo_reais:.2f} por operação")
+    print(f"  ACERTO DE EQUILÍBRIO {be:.1f}%  "
+          f"(vale para quem sai só no stop ou no alvo; a coluna manda)")
+    print("=" * 104)
+    print(f"  {'estratégia':<22}{'trades':>7}{'acerto':>9}{'payoff':>8}"
+          f"{'equilíb.':>10}{'lucro R$':>11}{'custos':>9}{'p-valor':>9}")
+    print("-" * 104)
+
+    resultados = bt.comparar(df, nomes, simbolo)
+    for r in resultados:
+        if "erro" in r:
+            print(f"  {r['estrategia']:<22}  erro: {r['erro']}")
+            continue
+        marca = "*" if r.get("saidas_por_sinal") else " "
+        print(f"  {r['estrategia']:<22}{r['trades']:>7}{r['acerto']:>8.1f}%"
+              f"{r['payoff']:>8.2f}{r['breakeven']:>9.1f}%{marca}"
+              f"{r['lucro_reais']:>+10.2f}{r['custo_total']:>9.2f}"
+              f"{r['p_valor']:>9.3f}")
+
+    validos = [r for r in resultados if "erro" not in r and r["trades"]]
+    if validos and not args.no_baseline:
+        alvo_tr = round(sum(r["trades"] for r in validos) / len(validos))
+        base = bt.referencia_aleatoria(df, alvo_tr, simbolo)
+        if base:
+            print("-" * 104)
+            print(f"  {base['estrategia']:<22}{base['trades']:>7}"
+                  f"{base['acerto']:>8.1f}%{'—':>8}{'—':>10}"
+                  f"{base['lucro_reais']:>+11.2f}")
+            print(f"  {'':<22}   acerto das sementes: {base['acerto_min']:.1f}% "
+                  f"a {base['acerto_max']:.1f}%  ← dentro disso não se "
+                  f"distingue de sorteio")
+
+    print("=" * 104)
+    for r in resultados:
+        if "erro" not in r:
+            print(f"  {r['estrategia']:<22} {r['veredito']}")
+    print("=" * 104)
+
+    aprovadas = [r for r in resultados
+                 if "erro" not in r and r["veredito"].startswith("APROVADA")]
+    print(f"\n  Custo total do atrito: R$ "
+          f"{sum(r.get('custo_total', 0) for r in validos):.2f} em "
+          f"{sum(r.get('trades', 0) for r in validos)} operações.")
+    if not aprovadas:
+        print("  Nenhuma estratégia aprovada. O custo menor da B3 não cria")
+        print("  vantagem onde ela não existe — só reduz o tamanho do prejuízo.")
+    else:
+        print(f"  {len(aprovadas)} aprovada(s). Valide fora da amostra antes")
+        print("  de considerar dinheiro real.")
+    print()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Constrói o parser. Separado de main() para poder ser testado."""
     parser = argparse.ArgumentParser(
@@ -1316,6 +1473,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_fund.add_argument("--referencia", type=float, default=4.0,
                         help="rendimento anual sem risco para comparar (%%)")
     p_fund.set_defaults(func=cmd_funding)
+
+    p_col = sub.add_parser(
+        "coletar-b3", help="baixa candles de WIN/WDO do MetaTrader 5 para CSV")
+    p_col.add_argument("--symbol", default="WIN$",
+                       help="código no MT5 (WIN$, WDO$, WINZ25...)")
+    p_col.add_argument("--timeframe", type=int, default=5,
+                       help="minutos por candle (padrão 5)")
+    p_col.add_argument("--candles", type=int, default=50000)
+    p_col.add_argument("--saida", default=None, help="caminho do CSV de saída")
+    p_col.set_defaults(func=cmd_coletar_b3)
+
+    p_b3 = sub.add_parser(
+        "backtest-b3", help="testa as estratégias em mini índice/mini dólar")
+    p_b3.add_argument("--csv", required=True, help="CSV gerado por coletar-b3")
+    p_b3.add_argument("--symbol", default=None, help="WIN ou WDO (deduzido do arquivo)")
+    p_b3.add_argument("--strategy", default=None, help="testa apenas uma")
+    p_b3.add_argument("--stop", type=float, default=150.0, help="stop em pontos")
+    p_b3.add_argument("--alvo", type=float, default=450.0, help="alvo em pontos")
+    p_b3.add_argument("--custo", type=float, default=10.0,
+                      help="custo ida+volta por contrato, em pontos "
+                           "(WIN: 10 pts = R$ 2,00 = 2 ticks de atrito)")
+    p_b3.add_argument("--contratos", type=int, default=1)
+    p_b3.add_argument("--capital", type=float, default=5000.0)
+    p_b3.add_argument("--fechar-as", default="17:30",
+                      help="hora de zerar a posição (day trade)")
+    p_b3.add_argument("--max-barras", type=int, default=0)
+    p_b3.add_argument("--min-confidence", type=float, default=0.55)
+    p_b3.add_argument("--no-baseline", action="store_true")
+    p_b3.set_defaults(func=cmd_backtest_b3)
 
     sub.add_parser("validate", help="valida a configuração").set_defaults(func=cmd_validate)
     sub.add_parser("strategies", help="lista as estratégias").set_defaults(func=cmd_strategies)
